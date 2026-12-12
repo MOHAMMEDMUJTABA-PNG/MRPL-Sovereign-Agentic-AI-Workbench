@@ -6,10 +6,13 @@ import {
   Zap,
   Clock,
   ShieldCheck,
+  ShieldAlert,
   Copy,
   Check,
   CheckCircle2,
-  FileText
+  AlertTriangle,
+  FileText,
+  Database
 } from 'lucide-react';
 import Badge from '../common/Badge';
 
@@ -22,6 +25,9 @@ export default function ChatMessage({ message, onSelectSources }) {
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
+
+  // Determine grounded/hallucination guard status
+  const isGrounded = message.grounded !== false; // true or undefined = treat as grounded for old mock messages
 
   return (
     <motion.div
@@ -53,6 +59,20 @@ export default function ChatMessage({ message, onSelectSources }) {
             <span className="text-[10px] font-mono text-slate-500">
               {message.timestamp}
             </span>
+            {/* Live grounded / hallucination guard badge */}
+            {isAi && message.grounded !== undefined && (
+              message.grounded ? (
+                <span className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                  <CheckCircle2 className="w-2.5 h-2.5" />
+                  GROUNDED
+                </span>
+              ) : (
+                <span className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-amber-500/10 text-amber-400 border border-amber-500/30">
+                  <AlertTriangle className="w-2.5 h-2.5" />
+                  GUARD ACTIVE
+                </span>
+              )
+            )}
           </div>
 
           {isAi && (
@@ -79,23 +99,27 @@ export default function ChatMessage({ message, onSelectSources }) {
             <div className="flex flex-wrap items-center gap-3">
               <span className="flex items-center gap-1 text-slate-300">
                 <Zap className="w-3 h-3 text-amber-400" />
-                <span>{message.model || "Llama-3-70B"}</span>
+                <span>{message.model || "Qwen3:8B"}</span>
               </span>
 
               <span className="flex items-center gap-1">
                 <Clock className="w-3 h-3 text-cyan-400" />
-                <span>Latency: {message.inferenceTime || "384ms"}</span>
+                <span>Latency: {message.inferenceTime || "—"}</span>
               </span>
 
-              {message.confidence && (
-                <span className="flex items-center gap-1 text-emerald-400">
-                  <CheckCircle2 className="w-3 h-3" />
-                  <span>Confidence: {message.confidence}%</span>
+              {message.retrievedChunks !== undefined && (
+                <span className="flex items-center gap-1 text-cyan-400">
+                  <Database className="w-3 h-3" />
+                  <span>{message.retrievedChunks}/{message.totalChunksSearched} chunks</span>
                 </span>
               )}
 
               <span className="hidden sm:inline-flex items-center gap-1 text-slate-400">
-                <ShieldCheck className="w-3 h-3 text-emerald-400" />
+                {isGrounded ? (
+                  <ShieldCheck className="w-3 h-3 text-emerald-400" />
+                ) : (
+                  <ShieldAlert className="w-3 h-3 text-amber-400" />
+                )}
                 <span>{message.sovereignMode || "Air-Gapped Enclave"}</span>
               </span>
             </div>

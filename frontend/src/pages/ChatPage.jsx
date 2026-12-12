@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { motion } from 'framer-motion';
+import { motion, AnimatePresence } from 'framer-motion';
 import {
   Send,
   Paperclip,
@@ -12,7 +12,12 @@ import {
   SlidersHorizontal,
   ChevronRight,
   PanelLeftClose,
-  PanelRightClose
+  PanelRightClose,
+  AlertTriangle,
+  Wifi,
+  WifiOff,
+  Square,
+  X
 } from 'lucide-react';
 import ConversationHistory from '../components/chat/ConversationHistory';
 import ChatMessage from '../components/chat/ChatMessage';
@@ -20,7 +25,7 @@ import SourcePanel from '../components/chat/SourcePanel';
 import Button from '../components/common/Button';
 import Badge from '../components/common/Badge';
 import { initialMessages, initialSessions, quickPromptPresets } from '../data/mockChat';
-import { mockApiService } from '../services/mockApiService';
+import { apiService } from '../services/apiService';
 
 export default function ChatPage() {
   const [sessions, setSessions] = useState(initialSessions);
@@ -31,12 +36,30 @@ export default function ChatPage() {
   const [activeSources, setActiveSources] = useState(initialMessages[1]?.sources || []);
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(true);
+  const [backendOnline, setBackendOnline] = useState(null); // null = unknown, true/false
+  const [backendError, setBackendError] = useState(null);
 
   const messagesEndRef = useRef(null);
+  const abortControllerRef = useRef(null);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isTyping]);
+
+  // Check backend health on mount
+  useEffect(() => {
+    apiService.checkHealth().then((health) => {
+      setBackendOnline(health.online);
+    });
+  }, []);
+
+  const handleStopGeneration = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+      setIsTyping(false);
+    }
+  };
 
   const handleSendMessage = async (textToSend) => {
     const text = textToSend || inputText;
@@ -49,24 +72,102 @@ export default function ChatPage() {
       content: text
     };
 
-    setMessages((prev) => [...prev, userMessage]);
+    const aiMsgId = `msg-ai-${Date.now()}`;
+    const initialAiMessage = {
+      id: aiMsgId,
+      sender: 'ai',
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      model: 'Qwen3:8B (Local Ollama)',
+      inferenceTime: 'Streaming...',
+      confidence: 0,
+      sovereignMode: 'On-Premise (Air-Gapped Enclave)',
+      content: '',
+      grounded: undefined,
+      sources: []
+    };
+
+    setMessages((prev) => [...prev, userMessage, initialAiMessage]);
     setInputText("");
     setIsTyping(true);
+    setBackendError(null);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     try {
-      const response = await mockApiService.sendChatMessage(activeSessionId, text);
-      setMessages((prev) => [...prev, response]);
-      if (response.sources && response.sources.length > 0) {
-        setActiveSources(response.sources);
-      }
+      await apiService.queryAgentStream(
+        { question: text },
+        {
+          signal: controller.signal,
+          onToken: (token) => {
+            setMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === aiMsgId ? { ...msg, content: msg.content + token } : msg
+              )
+            );
+          },
+          onMetadata: (metadata) => {
+            setMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === aiMsgId
+                  ? {
+                      ...msg,
+                      ...metadata,
+                      content: msg.content.trim() || metadata.content || msg.content
+                    }
+                  : msg
+              )
+            );
+            setBackendOnline(true);
+            if (metadata.sources && metadata.sources.length > 0) {
+              setActiveSources(metadata.sources);
+              setRightOpen(true);
+            }
+          },
+          onError: (err) => {
+            console.error('SSE Stream error:', err);
+            setMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === aiMsgId
+                  ? {
+                      ...msg,
+                      inferenceTime: 'Error',
+                      content: msg.content
+                        ? msg.content + `\n\n⚠️ _[Stream connection interrupted: ${err.message}]_`
+                        : `⚠️ **Inference Failed**\n\n_${err.message}_`
+                    }
+                  : msg
+              )
+            );
+          }
+        }
+      );
     } catch (err) {
-      console.error(err);
+      if (err.name !== 'AbortError') {
+        console.error('Agent query stream failed:', err);
+        setBackendOnline(false);
+        setBackendError(err.message);
+        setMessages((prev) =>
+          prev.map((msg) =>
+            msg.id === aiMsgId
+              ? {
+                  ...msg,
+                  inferenceTime: 'Failed',
+                  grounded: false,
+                  content: `⚠️ **Backend Unreachable**\n\nUnable to reach the sovereign FastAPI streaming endpoint at \`${apiService.getBaseUrl()}/api/v1/agent/query/stream\`.\n\nTo start the backend:\n\`\`\`\ncd backend\n.venv\\Scripts\\uvicorn app.main:app --reload --host 127.0.0.1 --port 8000\n\`\`\`\n\n_Error: ${err.message}_`
+                }
+              : msg
+          )
+        );
+      }
     } finally {
       setIsTyping(false);
+      abortControllerRef.current = null;
     }
   };
 
   const handleNewSession = () => {
+    if (isTyping) handleStopGeneration();
     const newSession = {
       id: `session-${Date.now()}`,
       title: `Engineering Session #${sessions.length + 1}`,
@@ -82,15 +183,22 @@ export default function ChatPage() {
         id: `msg-welcome-${Date.now()}`,
         sender: 'ai',
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        model: 'Llama-3-70B-Instruct-Q4_K_M',
-        inferenceTime: '120ms',
+        model: 'Qwen3:8B (Local Ollama)',
+        inferenceTime: '—',
         confidence: 100,
-        sovereignMode: 'On-Premise (Air-Gapped)',
-        content: `Sovereign AI diagnostic session initialized. All telemetry and manual queries are processed locally on **Dual NVIDIA RTX 6000 Ada** hardware without network egress.\n\nHow may I assist with equipment diagnostics, P&ID specifications, or plant safety protocols?`,
+        sovereignMode: 'On-Premise (Air-Gapped Enclave)',
+        grounded: true,
+        content: `Sovereign AI diagnostic session initialized. All queries are streamed token-by-token locally via **LangGraph Agent + Qwen3:8B** without network egress.\n\nPlease upload and index a document first, then ask questions grounded in your plant knowledge vault.`,
         sources: []
       }
     ]);
     setActiveSources([]);
+  };
+
+  const handleRetryHealth = async () => {
+    const health = await apiService.checkHealth();
+    setBackendOnline(health.online);
+    if (health.online) setBackendError(null);
   };
 
   return (
@@ -106,13 +214,29 @@ export default function ChatPage() {
             <PanelLeftClose className={`w-3.5 h-3.5 ${!leftOpen ? 'rotate-180 text-cyan-400' : ''}`} />
           </button>
           <span className="text-slate-400">Model:</span>
-          <span className="text-cyan-400 font-semibold">Llama-3-70B-Instruct-Q4_K_M</span>
+          <span className="text-cyan-400 font-semibold">Qwen3:8B (Local Ollama)</span>
           <span className="text-slate-600">|</span>
-          <span className="text-slate-400">Engine:</span>
-          <span className="text-slate-300">vLLM 0.6.2</span>
+          <span className="text-slate-400">Agent:</span>
+          <span className="text-slate-300">LangGraph SSE Stream</span>
         </div>
 
         <div className="flex items-center gap-2">
+          {/* Backend status indicator */}
+          {backendOnline === true && (
+            <Badge color="emerald" dot>ENCLAVE ONLINE</Badge>
+          )}
+          {backendOnline === false && (
+            <button
+              onClick={handleRetryHealth}
+              className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 text-[10px] font-mono hover:bg-red-500/20 transition-colors"
+            >
+              <WifiOff className="w-3 h-3" />
+              <span>BACKEND OFFLINE — RETRY</span>
+            </button>
+          )}
+          {backendOnline === null && (
+            <Badge color="amber" dot>CONNECTING...</Badge>
+          )}
           <Badge color="emerald" dot>AIR-GAPPED INFERENCE</Badge>
           <button
             onClick={() => setRightOpen(!rightOpen)}
@@ -157,14 +281,24 @@ export default function ChatPage() {
               <motion.div
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
-                className="flex items-center gap-3 p-3 rounded-lg bg-slate-900/40 border border-slate-800 text-xs font-mono text-cyan-400"
+                className="flex items-center justify-between gap-3 p-3 rounded-lg bg-slate-900/40 border border-slate-800 text-xs font-mono text-cyan-400"
               >
-                <div className="flex gap-1">
-                  <span className="w-2 h-2 rounded-full bg-cyan-400 animate-bounce"></span>
-                  <span className="w-2 h-2 rounded-full bg-cyan-400 animate-bounce [animation-delay:0.2s]"></span>
-                  <span className="w-2 h-2 rounded-full bg-cyan-400 animate-bounce [animation-delay:0.4s]"></span>
+                <div className="flex items-center gap-2.5">
+                  <div className="flex gap-1">
+                    <span className="w-2 h-2 rounded-full bg-cyan-400 animate-bounce"></span>
+                    <span className="w-2 h-2 rounded-full bg-cyan-400 animate-bounce [animation-delay:0.2s]"></span>
+                    <span className="w-2 h-2 rounded-full bg-cyan-400 animate-bounce [animation-delay:0.4s]"></span>
+                  </div>
+                  <span>Streaming grounded tokens from Qwen3:8B via SSE...</span>
                 </div>
-                <span>Synthesizing answer from local pgvector vault (Llama-3-70B)...</span>
+                <button
+                  onClick={handleStopGeneration}
+                  className="flex items-center gap-1 px-2 py-1 rounded bg-red-500/15 border border-red-500/30 text-red-400 hover:bg-red-500/25 text-[11px] transition-colors"
+                  title="Stop generating response"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  <span>Stop</span>
+                </button>
               </motion.div>
             )}
 
@@ -180,8 +314,9 @@ export default function ChatPage() {
             {quickPromptPresets.map((preset, idx) => (
               <button
                 key={idx}
+                disabled={isTyping}
                 onClick={() => handleSendMessage(preset)}
-                className="px-2.5 py-1 rounded-full bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 border border-slate-700/60 whitespace-nowrap transition-colors hover:border-cyan-500/40 text-[11px]"
+                className="px-2.5 py-1 rounded-full bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 border border-slate-700/60 whitespace-nowrap transition-colors hover:border-cyan-500/40 text-[11px] disabled:opacity-50"
               >
                 {preset}
               </button>
@@ -232,16 +367,27 @@ export default function ChatPage() {
                 <Mic className="w-4 h-4" />
               </button>
 
-              {/* Send Button */}
-              <Button
-                type="submit"
-                variant="primary"
-                disabled={!inputText.trim() || isTyping}
-                loading={isTyping}
-                className="h-[42px] px-4 rounded-xl"
-              >
-                <Send className="w-4 h-4" />
-              </Button>
+              {/* Send / Stop Button */}
+              {isTyping ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={handleStopGeneration}
+                  className="h-[42px] px-3.5 rounded-xl bg-red-500/10 border-red-500/30 text-red-400 hover:bg-red-500/20"
+                  title="Stop generating"
+                >
+                  <Square className="w-4 h-4 fill-current" />
+                </Button>
+              ) : (
+                <Button
+                  type="submit"
+                  variant="primary"
+                  disabled={!inputText.trim()}
+                  className="h-[42px] px-4 rounded-xl"
+                >
+                  <Send className="w-4 h-4" />
+                </Button>
+              )}
             </form>
           </div>
         </div>
